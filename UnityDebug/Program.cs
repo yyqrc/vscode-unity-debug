@@ -1,11 +1,8 @@
 ﻿using System;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Reflection;
 using Mono.Debugging.Client;
 using MonoDevelop.Debugger.Soft.Unity;
-using VSCodeDebug;
 
 namespace UnityDebug
 {
@@ -49,7 +46,7 @@ namespace UnityDebug
 
 			public string GetNewDebuggerLogFilename()
 			{
-				return Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location), Path.GetFileNameWithoutExtension(Assembly.GetExecutingAssembly().Location) + "-another-log.txt");
+				return Log.GetLogPath("UnityDebug-another-log.txt");
 			}
 		}
 
@@ -83,10 +80,17 @@ namespace UnityDebug
 		static void RunSession(Stream inputStream, Stream outputStream)
 		{
 			Log.Write("Running session");
-			DebugSession debugSession = new UnityDebugSession();
 			DebuggerLoggingService.CustomLogger = new CustomLogger();
-			debugSession.Start(inputStream, outputStream).Wait();
-			Log.Write("Session Terminated");
+			var debugSession = new UnityDebugSession();
+			try
+			{
+				debugSession.Start(inputStream, outputStream).Wait();
+			}
+			finally
+			{
+				debugSession.EmergencyDisconnect("DAP input closed");
+				Log.Write("Session Terminated");
+			}
 		}
 
 		static string GetUnityProcesses()

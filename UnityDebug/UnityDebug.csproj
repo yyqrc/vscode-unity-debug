@@ -7,7 +7,7 @@
     <OutputType>Exe</OutputType>
     <RootNamespace>UnityDebug</RootNamespace>
     <AssemblyName>UnityDebug</AssemblyName>
-    <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
     <TargetFrameworkProfile>
     </TargetFrameworkProfile>
   </PropertyGroup>

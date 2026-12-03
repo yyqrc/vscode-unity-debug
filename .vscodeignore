@@ -28,7 +28,12 @@ CHANGELOG.md
 # 依赖的源码（已编译到 bin）
 MonoDebug/**
 MonoDevelop.Debugger.Soft.Unity/**
+UnityDebug/**
+packages/**
+bin_backup/**
+.superpowers/**
 Screenshots/**
+*.vsix
 
 # 开发依赖
 node_modules/npm/**
@@ -48,5 +53,7 @@ node_modules/@types/**
 !.vscodeignore
 !package.json
 !bin/**
+bin/*-log.txt
+bin/SoftDebugger-diag.txt
 !Images/**
 !out/**

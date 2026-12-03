@@ -6,6 +6,23 @@ Git: https://github.com/Unity-Technologies/vscode-unity-debug
 Changes
 -------
 
+3.3.2
+=====
+ - Target .NET Framework 4.8 for UnityDebug adapter and Mono debugger libraries
+ - Performance: pipeline SDB metadata/mirror reads (`RequestBatch` over multiplexed `packet_id`s, compatible with SDB 2.1+) for multi-frame `stackTrace` and object/string/array `variables` expansion (`UNITY_DEBUG_DISABLE_PIPELINING=1` disables)
+ - Performance: skip full `EventType.TypeLoad` pauses on Mono < 2.9 (Unity 5.x SDB 2.1) by lazily indexing local `.mdb` symbols (`MdbSourceIndex`) and resolving types across all active AppDomains via `AssemblyMirror.GetType`, with automatic fallback when local symbols are unavailable (`UNITY_DEBUG_LEGACY_TYPELOAD=1` forces legacy mode)
+ - Performance: add direct fast-path evaluation in `Evaluate` for simple local/member/array-index paths, falling back to NRefactory for complex expressions and side-effecting getters
+ - Performance: keep a persistent FileStream in Log.cs, gate hot-path `[DIAG]` logging behind `UNITY_DEBUG_DIAG=1`, and enable `TCP_NODELAY` on SDB sockets
+ - Fix `suspend=n` attach race where `HandleEventSet(VMStart)` could resume a breakpoint hit right after `OnStarted()` bound it
+ - Performance: eliminate redundant remote `GetAssemblyObject().Domain` RPCs in `RegisterAssembly` on Mono < 2.45, clean `type_to_source` on domain unload, and fast-path `ResolveBreakpoints` when no breakpoints are pending
+ - Performance: lazily evaluate nested object children (`VariableHandle`) on `variables`/`setVariable` instead of eager `GetAllChildren()`, and lazily initialize `PlayerConnection` discovery
+ - Fix Mono 2.1 / Unity 5.x race where concurrent non-break events (ThreadStart/ThreadDeath/TypeLoad) prematurely resumed the VM while stopped on a breakpoint
+ - Synchronously resume and detach the target VM on DAP disconnect and stdin EOF before closing the connector transport
+ - Publish `continued` and invalidate stale frame/variable handles synchronously via `TargetStarted` on continue/step
+ - Return proper DAP errors for invalid frame handles, non-stopped execution requests, and invalid `setVariable` arguments; fix duplicate DAP error responses
+ - Support case-insensitive `.cs` file extensions for Mono breakpoints
+ - Write adapter and SoftDebugger diagnostic logs to `UNITY_DEBUG_LOG_DIR` or system temp instead of the extension `bin/` directory
+
 3.0.2
 =====
  - Update vscode dependencies

@@ -49,26 +49,49 @@ namespace UnityDebug
 
         AutoResetEvent m_ResumeEvent;
         bool m_DebuggeeExecuting;
+        volatile bool m_PauseRequested;
         readonly object m_Lock = new object();
         SoftDebuggerSession m_Session;
         ProcessInfo m_ActiveProcess;
         Dictionary<string, Dictionary<int, Breakpoint>> m_Breakpoints;
         List<Catchpoint> m_Catchpoints;
+        readonly List<FunctionBreakpoint> m_FunctionBreakpoints = new List<FunctionBreakpoint>();
         DebuggerSessionOptions m_DebuggerSessionOptions;
 
-        Handles<ObjectValue[]> m_VariableHandles;
+        readonly Handles<VariableHandle> m_VariableHandles;
         Handles<StackFrame> m_FrameHandles;
         ObjectValue m_Exception;
         Dictionary<int, Thread> m_SeenThreads;
         bool m_Terminated;
         IUnityDbgConnector unityDebugConnector;
 
+        sealed class VariableHandle
+        {
+            readonly ObjectValue parent;
+            ObjectValue[] children;
+
+            public VariableHandle(ObjectValue[] children)
+            {
+                this.children = children;
+            }
+
+            public VariableHandle(ObjectValue parent)
+            {
+                this.parent = parent;
+            }
+
+            public ObjectValue[] GetChildren()
+            {
+                return children ?? (children = parent?.GetAllChildren() ?? new ObjectValue[0]);
+            }
+        }
+
         public UnityDebugSession()
         {
             Log.Write("Constructing UnityDebugSession");
             m_ResumeEvent = new AutoResetEvent(false);
             m_Breakpoints = new Dictionary<string, Dictionary<int, Breakpoint>>();
-            m_VariableHandles = new Handles<ObjectValue[]>();
+            m_VariableHandles = new Handles<VariableHandle>();
             m_FrameHandles = new Handles<StackFrame>();
             m_SeenThreads = new Dictionary<int, Thread>();
 
@@ -82,8 +105,6 @@ namespace UnityDebug
 
             m_Catchpoints = new List<Catchpoint>();
 
-            DebuggerLoggingService.CustomLogger = new CustomLogger();
-
             m_Session.ExceptionHandler = ex =>
             {
                 return true;
@@ -96,7 +117,8 @@ namespace UnityDebug
 
             m_Session.TargetStopped += (sender, e) =>
             {
-                Log.Write($"[DIAG] EVENT TargetStopped: thread={e.Thread?.Id}, backtrace={e.Backtrace != null}");
+                if (Log.DiagnosticsEnabled)
+                    Log.DiagWrite($"[DIAG] EVENT TargetStopped: thread={e.Thread?.Id}, backtrace={e.Backtrace != null}");
                 if (e.Backtrace != null)
                 {
                     Frame = e.Backtrace.GetFrame(0);
@@ -107,24 +129,30 @@ namespace UnityDebug
                 }
 
                 Stopped();
-                SendEvent(CreateStoppedEvent("step", e.Thread));
-                Log.Write("[DIAG] EVENT TargetStopped: setting m_ResumeEvent");
+                var reason = m_PauseRequested ? "pause" : "step";
+                m_PauseRequested = false;
+                SendEvent(CreateStoppedEvent(reason, e.Thread));
+                Log.DiagWrite("[DIAG] EVENT TargetStopped: setting m_ResumeEvent");
                 m_ResumeEvent.Set();
             };
 
             m_Session.TargetHitBreakpoint += (sender, e) =>
             {
-                Log.Write($"[DIAG] EVENT TargetHitBreakpoint: thread={e.Thread?.Id}, backtrace frames={e.Backtrace?.FrameCount}");
+                m_PauseRequested = false;
+                if (Log.DiagnosticsEnabled)
+                    Log.DiagWrite($"[DIAG] EVENT TargetHitBreakpoint: thread={e.Thread?.Id}, backtrace frames={e.Backtrace?.FrameCount}");
                 Frame = e.Backtrace.GetFrame(0);
                 Stopped();
                 SendEvent(CreateStoppedEvent("breakpoint", e.Thread));
-                Log.Write("[DIAG] EVENT TargetHitBreakpoint: setting m_ResumeEvent");
+                Log.DiagWrite("[DIAG] EVENT TargetHitBreakpoint: setting m_ResumeEvent");
                 m_ResumeEvent.Set();
             };
 
             m_Session.TargetExceptionThrown += (sender, e) =>
             {
-                Log.Write($"[DIAG] EVENT TargetExceptionThrown: thread={e.Thread?.Id}");
+                m_PauseRequested = false;
+                if (Log.DiagnosticsEnabled)
+                    Log.DiagWrite($"[DIAG] EVENT TargetExceptionThrown: thread={e.Thread?.Id}");
                 Frame = e.Backtrace.GetFrame(0);
                 for (var i = 0; i < e.Backtrace.FrameCount; i++)
                 {
@@ -136,19 +164,20 @@ namespace UnityDebug
                 }
 
                 Stopped();
-                var ex = DebuggerActiveException();
+                var ex = DebuggerActiveException(allowTargetInvoke: m_Session?.VirtualMachine.Version.AtLeast(2, 9) != false);
                 if (ex != null)
                 {
                     m_Exception = ex.Instance;
                     SendEvent(CreateStoppedEvent("exception", e.Thread, ex.Message));
                 }
 
-                Log.Write("[DIAG] EVENT TargetExceptionThrown: setting m_ResumeEvent");
+                Log.DiagWrite("[DIAG] EVENT TargetExceptionThrown: setting m_ResumeEvent");
                 m_ResumeEvent.Set();
             };
 
             m_Session.TargetUnhandledException += (sender, e) =>
             {
+                m_PauseRequested = false;
                 Stopped();
                 var ex = DebuggerActiveException();
                 if (ex != null)
@@ -162,19 +191,20 @@ namespace UnityDebug
 
             m_Session.TargetStarted += (sender, e) =>
             {
-                Log.Write("[DIAG] EVENT TargetStarted");
+                Log.DiagWrite("[DIAG] EVENT TargetStarted");
             };
 
             m_Session.TargetReady += (sender, e) =>
             {
-                Log.Write("[DIAG] EVENT TargetReady");
+                Log.Write("EVENT TargetReady");
                 m_ActiveProcess = m_Session.GetProcesses().SingleOrDefault();
-                Log.Write($"[DIAG] EVENT TargetReady: activeProcess={m_ActiveProcess?.Name}");
+                if (Log.DiagnosticsEnabled)
+                    Log.DiagWrite($"[DIAG] EVENT TargetReady: activeProcess={m_ActiveProcess?.Name}");
             };
 
             m_Session.TargetExited += (sender, e) =>
             {
-                Log.Write("[DIAG] EVENT TargetExited");
+                Log.Write("EVENT TargetExited");
                 DebuggerKill();
 
                 Terminate("target exited");
@@ -184,19 +214,29 @@ namespace UnityDebug
 
             m_Session.TargetInterrupted += (sender, e) =>
             {
-                Log.Write("[DIAG] EVENT TargetInterrupted: setting m_ResumeEvent");
+                m_PauseRequested = false;
+                if (e.Backtrace != null)
+                {
+                    Frame = e.Backtrace.GetFrame(0);
+                    Stopped();
+                    SendEvent(CreateStoppedEvent("pause", e.Thread));
+                }
+
+                Log.DiagWrite("[DIAG] EVENT TargetInterrupted: setting m_ResumeEvent");
                 m_ResumeEvent.Set();
             };
 
             m_Session.TargetEvent += (sender, e) =>
             {
-                Log.Write($"[DIAG] EVENT TargetEvent: type={e.GetType().Name}");
+                if (Log.DiagnosticsEnabled)
+                    Log.DiagWrite($"[DIAG] EVENT TargetEvent: type={e.GetType().Name}");
             };
 
             m_Session.TargetThreadStarted += (sender, e) =>
             {
                 var tid = (int)e.Thread.Id;
-                Log.Write($"[DIAG] EVENT TargetThreadStarted: tid={tid}, name={e.Thread.Name}");
+                if (Log.DiagnosticsEnabled)
+                    Log.DiagWrite($"[DIAG] EVENT TargetThreadStarted: tid={tid}, name={e.Thread.Name}");
                 lock (m_SeenThreads)
                 {
                     m_SeenThreads[tid] = new Thread(tid, e.Thread.Name);
@@ -208,7 +248,8 @@ namespace UnityDebug
             m_Session.TargetThreadStopped += (sender, e) =>
             {
                 var tid = (int)e.Thread.Id;
-                Log.Write($"[DIAG] EVENT TargetThreadStopped: tid={tid}");
+                if (Log.DiagnosticsEnabled)
+                    Log.DiagWrite($"[DIAG] EVENT TargetThreadStopped: tid={tid}");
                 lock (m_SeenThreads)
                 {
                     m_SeenThreads.Remove(tid);
@@ -243,8 +284,7 @@ namespace UnityDebug
                 // This debug adapter does not need the configurationDoneRequest.
                 supportsConfigurationDoneRequest = false,
 
-                // This debug adapter does not support function breakpoints.
-                supportsFunctionBreakpoints = false,
+                supportsFunctionBreakpoints = true,
 
                 // This debug adapter support conditional breakpoints.
                 supportsConditionalBreakpoints = true,
@@ -357,7 +397,8 @@ namespace UnityDebug
 
         void Connect(IPAddress address, int port)
         {
-            Log.Write($"[DIAG] Connect: {address}:{port}");
+            if (Log.DiagnosticsEnabled)
+                Log.DiagWrite($"[DIAG] Connect: {address}:{port}");
             lock (m_Lock)
             {
                 var args0 = new SoftDebuggerConnectArgs(string.Empty, address, port)
@@ -366,9 +407,9 @@ namespace UnityDebug
                     TimeBetweenConnectionAttempts = CONNECTION_ATTEMPT_INTERVAL
                 };
 
-                Log.Write("[DIAG] Connect: calling m_Session.Run()...");
+                Log.DiagWrite("[DIAG] Connect: calling m_Session.Run()...");
                 m_Session.Run(new SoftDebuggerStartInfo(args0), m_DebuggerSessionOptions);
-                Log.Write("[DIAG] Connect: m_Session.Run() returned, setting m_DebuggeeExecuting=true");
+                Log.DiagWrite("[DIAG] Connect: m_Session.Run() returned, setting m_DebuggeeExecuting=true");
 
                 m_DebuggeeExecuting = true;
             }
@@ -377,7 +418,8 @@ namespace UnityDebug
         //---- private ------------------------------------------
         void SetExceptionBreakpoints(dynamic exceptionOptions)
         {
-            Log.Write($"UnityDebug: SetExceptionBreakpoints: {exceptionOptions}");
+            if (Log.DiagnosticsEnabled)
+                Log.DiagWrite($"[DIAG] UnityDebug: SetExceptionBreakpoints: {exceptionOptions}");
             if (exceptionOptions == null)
             {
                 return;
@@ -422,97 +464,170 @@ namespace UnityDebug
 
         public override void Disconnect(Response response, dynamic args)
         {
-            Log.Write($"[DIAG] Disconnect: enter, m_DebuggeeExecuting={m_DebuggeeExecuting}, m_Session.IsRunning={m_Session?.IsRunning}");
-            if (unityDebugConnector != null)
-            {
-                unityDebugConnector.OnDisconnect();
-                unityDebugConnector = null;
-            }
-
-            lock (m_Lock)
-            {
-                if (m_Session != null)
-                {
-                    m_DebuggeeExecuting = true;
-                    m_Breakpoints = null;
-                    m_Session.Breakpoints.Clear();
-                    m_Session.Continue();
-                    m_Session.Detach();
-                    m_Session.Adaptor.Dispose();
-                    m_Session = null;
-                }
-            }
-
+            DisconnectCore("DAP disconnect");
             SendOutput("stdout", "UnityDebug: Disconnected");
             SendResponse(response);
         }
 
+        public void EmergencyDisconnect(string reason)
+        {
+            try
+            {
+                DisconnectCore(reason);
+            }
+            catch (Exception ex)
+            {
+                Log.LogError("Emergency disconnect failed", ex);
+            }
+        }
+
+        void DisconnectCore(string reason)
+        {
+            SoftDebuggerSession session;
+            IUnityDbgConnector connector;
+            lock (m_Lock)
+            {
+                session = m_Session;
+                connector = unityDebugConnector;
+                m_Session = null;
+                unityDebugConnector = null;
+                m_DebuggeeExecuting = true;
+                m_PauseRequested = false;
+                m_Breakpoints.Clear();
+                m_Catchpoints.Clear();
+                m_FunctionBreakpoints.Clear();
+                Stopped();
+                Frame = null;
+            }
+
+            if (session != null)
+            {
+                try { session.Breakpoints.Clear(); }
+                catch (Exception ex) { Log.LogError("Breakpoint cleanup failed", ex); }
+
+                // Session Continue and Detach queue work on background threads.
+                // Finish the VM commands here before EOF allows the adapter process to exit.
+                var vm = session.VirtualMachine;
+                try
+                {
+                    session.ResumeForDisconnect();
+                }
+                catch (Exception ex) { Log.LogError("Continue during disconnect failed", ex); }
+
+                try { vm?.Detach(); }
+                catch (Exception ex) { Log.LogError("Detach failed", ex); }
+
+                try { session.Adaptor.Dispose(); }
+                catch (Exception ex) { Log.LogError("Adaptor dispose failed", ex); }
+            }
+
+            // The connector can own the transport used by the VM commands.
+            try { connector?.OnDisconnect(); }
+            catch (Exception ex) { Log.LogError("Connector disconnect failed", ex); }
+
+            if (session != null || connector != null)
+                Log.Write($"Disconnected debugger: {reason}");
+        }
+
         public override void SetFunctionBreakpoints(Response response, dynamic arguments)
         {
-            Log.Write($"UnityDebug: SetFunctionBreakpoints: {response} ; {arguments}");
             var breakpoints = new List<VSCodeDebug.Breakpoint>();
+            var requests = ((JObject)arguments)?["breakpoints"] as JArray;
+            lock (m_Lock)
+            {
+                var session = m_Session;
+                foreach (var breakpoint in m_FunctionBreakpoints)
+                    session?.Breakpoints.Remove(breakpoint);
+                m_FunctionBreakpoints.Clear();
+
+                if (requests != null)
+                {
+                    foreach (var request in requests.OfType<JObject>())
+                    {
+                        string name = (string)request["name"];
+                        if (session == null || string.IsNullOrWhiteSpace(name))
+                        {
+                            breakpoints.Add(new VSCodeDebug.Breakpoint(false, 0, 0, "Function name or session missing"));
+                            continue;
+                        }
+                        name = name.Trim();
+                        var breakpoint = new FunctionBreakpoint(name, "C#")
+                        {
+                            ConditionExpression = (string)request["condition"]
+                        };
+                        var open = name.IndexOf('(');
+                        if (open >= 0)
+                        {
+                            if (!name.EndsWith(")", StringComparison.Ordinal) ||
+                                !FunctionBreakpoint.TryParseParameters(name, open + 1, name.Length - 1, out var parameterTypes))
+                            {
+                                breakpoints.Add(new VSCodeDebug.Breakpoint(false, 0, 0, "Invalid function signature"));
+                                continue;
+                            }
+                            breakpoint.ParamTypes = parameterTypes;
+                        }
+                        var added = session.Breakpoints.Add(breakpoint);
+                        if (added)
+                            m_FunctionBreakpoints.Add(breakpoint);
+                        breakpoints.Add(new VSCodeDebug.Breakpoint(added, 0, 0, null));
+                    }
+                }
+            }
             SendResponse(response, new SetFunctionBreakpointsBody(breakpoints.ToArray()));
         }
 
         public override void Continue(Response response, dynamic arguments)
         {
-            Log.Write($"[DIAG] Continue: enter, m_DebuggeeExecuting={m_DebuggeeExecuting}");
-            WaitForSuspend();
-            SendResponse(response, new ContinueResponseBody());
-            lock (m_Lock)
-            {
-                if (m_Session == null || m_Session.IsRunning || m_Session.HasExited) return;
-
-                m_Session.Continue();
-                m_DebuggeeExecuting = true;
-            }
+            ResumeTarget(response, "continue", session => session.Continue(), new ContinueResponseBody());
         }
 
         public override void Next(Response response, dynamic arguments)
         {
-            Log.Write($"UnityDebug: Next: {response} ; {arguments}");
-            WaitForSuspend();
-            SendResponse(response);
-            lock (m_Lock)
-            {
-                if (m_Session == null || m_Session.IsRunning || m_Session.HasExited) return;
-
-                m_Session.NextLine();
-                m_DebuggeeExecuting = true;
-            }
+            ResumeTarget(response, "next", session => session.NextLine());
         }
 
         public override void StepIn(Response response, dynamic arguments)
         {
-            Log.Write($"UnityDebug: StepIn: {response} ; {arguments}");
-            WaitForSuspend();
-            SendResponse(response);
-            lock (m_Lock)
-            {
-                if (m_Session == null || m_Session.IsRunning || m_Session.HasExited) return;
-
-                m_Session.StepLine();
-                m_DebuggeeExecuting = true;
-            }
+            ResumeTarget(response, "stepIn", session => session.StepLine());
         }
 
         public override void StepOut(Response response, dynamic arguments)
         {
-            Log.Write($"UnityDebug: StepIn: {response} ; {arguments}");
-            WaitForSuspend();
-            SendResponse(response);
+            ResumeTarget(response, "stepOut", session => session.Finish());
+        }
+
+        void ResumeTarget(Response response, string reason, Action<SoftDebuggerSession> resume, ResponseBody body = null)
+        {
             lock (m_Lock)
             {
-                if (m_Session == null || m_Session.IsRunning || m_Session.HasExited) return;
+                var session = m_Session;
+                if (session == null || !session.IsConnected || session.IsRunning || session.HasExited)
+                {
+                    SendErrorResponse(response, 3015, reason + ": target is not stopped");
+                    return;
+                }
 
-                m_Session.Finish();
-                m_DebuggeeExecuting = true;
+                m_ResumeEvent.Reset();
+                // Mono raises TargetStarted synchronously before queuing the operation.
+                // Publish the transition before a fast step can report its next stop.
+                EventHandler onStarted = (sender, args) => MarkContinued(reason);
+                session.TargetStarted += onStarted;
+                try
+                {
+                    resume(session);
+                }
+                finally
+                {
+                    session.TargetStarted -= onStarted;
+                }
             }
+            SendResponse(response, body);
         }
 
         public override void Pause(Response response, dynamic arguments)
         {
-            Log.Write($"UnityDebug: StepIn: {response} ; {arguments}");
+            if (Log.DiagnosticsEnabled)
+                Log.DiagWrite($"[DIAG] UnityDebug: Pause: {response} ; {arguments}");
             SendResponse(response);
             PauseDebugger();
         }
@@ -522,7 +637,10 @@ namespace UnityDebug
             lock (m_Lock)
             {
                 if (m_Session != null && m_Session.IsRunning)
+                {
+                    m_PauseRequested = true;
                     m_Session.Stop();
+                }
             }
         }
 
@@ -531,46 +649,71 @@ namespace UnityDebug
             var reference = GetInt(arguments, "variablesReference", -1);
             if (reference == -1)
             {
-                SendErrorResponse(response, 3009, "variables: property 'variablesReference' is missing", null, false, true);
+                SendErrorResponse(response, 3009, "setVariable: property 'variablesReference' is missing", null, false, true);
                 return;
             }
 
-            var value = GetString(arguments, "value");
-            if (m_VariableHandles.TryGet(reference, out var children))
+            var args = arguments as JObject;
+            var nameToken = args?["name"];
+            var name = nameToken?.Type == JTokenType.String ? (string)nameToken : null;
+            if (string.IsNullOrWhiteSpace(name))
             {
-                if (children != null && children.Length > 0)
+                SendErrorResponse(response, 3016, "setVariable: property 'name' must be a non-empty string", null, false, true);
+                return;
+            }
+
+            var valueToken = args["value"];
+            if (valueToken?.Type != JTokenType.String)
+            {
+                SendErrorResponse(response, 3016, "setVariable: property 'value' must be a string", null, false, true);
+                return;
+            }
+
+            if (m_VariableHandles.TryGet(reference, out var handle))
+            {
+                foreach (var v in handle.GetChildren().Take(MAX_CHILDREN))
                 {
-                    if (children.Length > MAX_CHILDREN)
+                    if (v.IsError)
+                        continue;
+                    v.WaitHandle.WaitOne();
+                    if (v.Name != name)
+                        continue;
+
+                    if (v.IsReadOnly)
                     {
-                        children = children.Take(MAX_CHILDREN).ToArray();
+                        SendErrorResponse(response, 3016, "setVariable: variable is read-only", null, false, true);
+                        return;
                     }
 
-                    foreach (var v in children)
+                    try
                     {
-                        if (v.IsError)
-                            continue;
-                        v.WaitHandle.WaitOne();
-                        var variable = CreateVariable(v);
-                        if (variable.name == GetString(arguments, "name"))
-                        {
-                            v.Value = value;
-                            SendResponse(response, new SetVariablesResponseBody(value, variable.type, variable.variablesReference));
-                        }
+                        v.Value = (string)valueToken;
+                        var updated = CreateVariable(v);
+                        SendResponse(response, new SetVariablesResponseBody(updated.value, updated.type, updated.variablesReference));
                     }
+                    catch (Exception ex)
+                    {
+                        SendErrorResponse(response, 3016, "setVariable failed: " + ex.Message, null, false, true);
+                    }
+                    return;
                 }
             }
+
+            SendErrorResponse(response, 3016, "setVariable: variable was not found in the supplied reference", null, false, true);
         }
 
         public override void SetExceptionBreakpoints(Response response, dynamic arguments)
         {
-            Log.Write($"UnityDebug: StepIn: {response} ; {arguments}");
+            if (Log.DiagnosticsEnabled)
+                Log.DiagWrite($"[DIAG] UnityDebug: StepIn: {response} ; {arguments}");
             SetExceptionBreakpoints(arguments.exceptionOptions);
             SendResponse(response);
         }
 
         public override void SetBreakpoints(Response response, dynamic arguments)
         {
-            Log.Write($"[DIAG] SetBreakpoints: enter");
+            if (Log.DiagnosticsEnabled)
+                Log.DiagWrite($"[DIAG] SetBreakpoints: enter");
             string path = null;
 
             if (arguments.source != null)
@@ -642,7 +785,7 @@ namespace UnityDebug
                     {
                         Log.Write(e.StackTrace);
                         SendErrorResponse(response, 3011, "setBreakpoints: " + e.Message, null, false, true);
-                        responseBreakpoints.Add(new VSCodeDebug.Breakpoint(false, breakpoint.line, breakpoint.column, e.Message));
+                        return;
                     }
                 }
                 else
@@ -652,13 +795,15 @@ namespace UnityDebug
                 }
             }
 
-            Log.Write($"[DIAG] SetBreakpoints: done, {responseBreakpoints.Count} breakpoints set for {path}");
+            if (Log.DiagnosticsEnabled)
+                Log.DiagWrite($"[DIAG] SetBreakpoints: done, {responseBreakpoints.Count} breakpoints set for {path}");
             SendResponse(response, new SetBreakpointsResponseBody(responseBreakpoints));
         }
 
         public override void StackTrace(Response response, dynamic arguments)
         {
-            Log.Write($"UnityDebug: StackTrace: {response} ; {arguments}");
+            if (Log.DiagnosticsEnabled)
+                Log.DiagWrite($"[DIAG] UnityDebug: StackTrace: {response} ; {arguments}");
             int maxLevels = GetInt(arguments, "levels", 10);
             int startFrame = GetInt(arguments, "startFrame", 0);
             int threadReference = GetInt(arguments, "threadId", 0);
@@ -736,18 +881,23 @@ namespace UnityDebug
         {
             int frameId = GetInt(args, "frameId", 0);
             var frame = m_FrameHandles.Get(frameId, null);
+            if (frame == null)
+            {
+                SendErrorResponse(response, 1020, "Invalid stack frame");
+                return;
+            }
 
             var scopes = new List<Scope>();
 
             if (frame.Index == 0 && m_Exception != null)
             {
-                scopes.Add(new Scope("Exception", m_VariableHandles.Create(new[] { m_Exception })));
+                scopes.Add(new Scope("Exception", m_VariableHandles.Create(new VariableHandle(new[] { m_Exception }))));
             }
 
             var locals = new[] { frame.GetThisReference() }.Concat(frame.GetParameters()).Concat(frame.GetLocalVariables()).Where(x => x != null).ToArray();
             if (locals.Length > 0)
             {
-                scopes.Add(new Scope("Local", m_VariableHandles.Create(locals)));
+                scopes.Add(new Scope("Local", m_VariableHandles.Create(new VariableHandle(locals))));
             }
 
             SendResponse(response, new ScopesResponseBody(scopes));
@@ -765,9 +915,10 @@ namespace UnityDebug
             WaitForSuspend();
             var variables = new List<Variable>();
 
-            if (m_VariableHandles.TryGet(reference, out var children))
+            if (m_VariableHandles.TryGet(reference, out var handle))
             {
-                if (children != null && children.Length > 0)
+                var children = handle.GetChildren();
+                if (children.Length > 0)
                 {
                     var more = false;
                     if (children.Length > MAX_CHILDREN)
@@ -827,6 +978,96 @@ namespace UnityDebug
             SendResponse(response, new ThreadsResponseBody(threads));
         }
 
+        static readonly HashSet<string> CSharpKeywords = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked",
+            "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else",
+            "enum", "event", "explicit", "extern", "false", "finally", "fixed", "float", "for",
+            "foreach", "goto", "if", "implicit", "in", "int", "interface", "internal", "is", "lock",
+            "long", "namespace", "new", "null", "object", "operator", "out", "override", "params",
+            "private", "protected", "public", "readonly", "ref", "return", "sbyte", "sealed", "short",
+            "sizeof", "stackalloc", "static", "string", "struct", "switch", "this", "throw", "true",
+            "try", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "virtual",
+            "void", "volatile", "while", "__arglist", "__makeref", "__reftype", "__refvalue"
+        };
+
+        static bool IsIdentifierStart(char c) =>
+            c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z';
+
+        static bool IsDigit(char c) => c >= '0' && c <= '9';
+
+        static string ReadIdentifier(string expression, ref int cursor, bool allowThis, out bool isThis)
+        {
+            isThis = false;
+            bool escaped = cursor < expression.Length && expression[cursor] == '@';
+            if (escaped)
+                cursor++;
+            int start = cursor;
+            if (cursor == expression.Length || !IsIdentifierStart(expression[cursor++]))
+                return null;
+            while (cursor < expression.Length && (IsIdentifierStart(expression[cursor]) || IsDigit(expression[cursor])))
+                cursor++;
+            var name = expression.Substring(start, cursor - start);
+            isThis = allowThis && !escaped && name == "this";
+            return escaped || isThis || !CSharpKeywords.Contains(name) ? name : null;
+        }
+
+        static bool TryFastEvaluate(StackFrame frame, string expression, EvaluationOptions options, out ObjectValue result)
+        {
+            result = null;
+            var path = expression.Trim();
+            int cursor = 0;
+            var root = ReadIdentifier(path, ref cursor, true, out var isThis);
+            if (root == null)
+                return false;
+
+            var steps = new List<(string Member, int Index)>();
+            while (cursor < path.Length)
+            {
+                switch (path[cursor++])
+                {
+                    case '.':
+                        var member = ReadIdentifier(path, ref cursor, false, out _);
+                        if (member == null)
+                            return false;
+                        steps.Add((member, 0));
+                        break;
+                    case '[':
+                        int start = cursor;
+                        int index = 0;
+                        while (cursor < path.Length && IsDigit(path[cursor]))
+                        {
+                            int digit = path[cursor++] - '0';
+                            if (index > (int.MaxValue - digit) / 10)
+                                return false;
+                            index = index * 10 + digit;
+                        }
+                        if (cursor == start || cursor == path.Length || path[cursor++] != ']')
+                            return false;
+                        steps.Add((null, index));
+                        break;
+                    default:
+                        return false;
+                }
+            }
+
+            try
+            {
+                var value = frame.GetValueByPath(isThis ? null : root, steps, options);
+                if (value == null)
+                    return false;
+                value.WaitHandle.WaitOne();
+                if (value.IsError || value.IsUnknown || value.IsNotSupported || value.IsImplicitNotSupported)
+                    return false;
+                result = value;
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
         public override void Evaluate(Response response, dynamic args)
         {
             var expression = GetString(args, "expression");
@@ -845,17 +1086,22 @@ namespace UnityDebug
                 return;
             }
 
-            if (!frame.ValidateExpression(expression))
-            {
-                SendError(response, "invalid expression");
-                return;
-            }
-
             var evaluationOptions = m_DebuggerSessionOptions.EvaluationOptions.Clone();
             evaluationOptions.EllipsizeStrings = false;
             evaluationOptions.AllowMethodEvaluation = true;
-            var val = frame.GetExpressionValue(expression, evaluationOptions);
-            val.WaitHandle.WaitOne();
+            bool fast = TryFastEvaluate(frame, expression, evaluationOptions, out ObjectValue val);
+            if (Log.DiagnosticsEnabled)
+                Log.DiagWrite($"[DIAG] Evaluate path: {(fast ? "direct" : "expression parser")}");
+            if (!fast)
+            {
+                if (!frame.ValidateExpression(expression))
+                {
+                    SendError(response, "invalid expression");
+                    return;
+                }
+                val = frame.GetExpressionValue(expression, evaluationOptions);
+                val.WaitHandle.WaitOne();
+            }
 
             var flags = val.Flags;
             if (flags.HasFlag(ObjectValueFlags.Error) || flags.HasFlag(ObjectValueFlags.NotSupported))
@@ -885,7 +1131,7 @@ namespace UnityDebug
             int handle = 0;
             if (val.HasChildren)
             {
-                handle = m_VariableHandles.Create(val.GetAllChildren());
+                handle = m_VariableHandles.Create(new VariableHandle(val));
             }
 
             SendResponse(response, new EvaluateResponseBody(val.DisplayValue, handle));
@@ -922,7 +1168,7 @@ namespace UnityDebug
 
         StoppedEvent CreateStoppedEvent(string reason, ThreadInfo ti, string text = null)
         {
-            return new StoppedEvent((int)ti.Id, reason, text);
+            return new StoppedEvent(ti != null ? (int)ti.Id : 0, reason, text);
         }
 
         ThreadInfo FindThread(int threadReference)
@@ -948,11 +1194,13 @@ namespace UnityDebug
             m_FrameHandles.Reset();
         }
 
-        /*private Variable CreateVariable(ObjectValue v)
+        void MarkContinued(string reason)
         {
-            var pname = String.Format("{0} {1}", v.TypeName, v.Name);
-            return new Variable(pname, v.DisplayValue, v.HasChildren ? _variableHandles.Create(v.GetAllChildren()) : 0);
-        }*/
+            m_DebuggeeExecuting = true;
+            m_VariableHandles.Reset();
+            m_FrameHandles.Reset();
+            SendEvent(new Event("continued", new { allThreadsContinued = true, reason }));
+        }
 
         Variable CreateVariable(ObjectValue v)
         {
@@ -962,7 +1210,7 @@ namespace UnityDebug
                 dv = dv.Substring(1, dv.Length - 2);
             }
 
-            return new Variable(v.Name, dv, v.TypeName, v.HasChildren ? m_VariableHandles.Create(v.GetAllChildren()) : 0);
+            return new Variable(v.Name, dv, v.TypeName, v.HasChildren ? m_VariableHandles.Create(new VariableHandle(v)) : 0);
         }
 
         Backtrace DebuggerActiveBacktrace()
@@ -971,15 +1219,19 @@ namespace UnityDebug
             return thr == null ? null : thr.Backtrace;
         }
 
-        ExceptionInfo DebuggerActiveException()
+        ExceptionInfo DebuggerActiveException(bool allowTargetInvoke = true)
         {
             var bt = DebuggerActiveBacktrace();
-            return bt?.GetFrame(0).GetException();
+            if (allowTargetInvoke)
+                return bt?.GetFrame(0).GetException();
+            var options = m_DebuggerSessionOptions.EvaluationOptions.Clone();
+            options.AllowTargetInvoke = false;
+            return bt?.GetFrame(0).GetException(options);
         }
 
         bool HasMonoExtension(string path)
         {
-            return MONO_EXTENSIONS.Any(path.EndsWith);
+            return MONO_EXTENSIONS.Any(extension => path.EndsWith(extension, StringComparison.OrdinalIgnoreCase));
         }
 
         static int GetInt(dynamic container, string propertyName, int dflt = 0)
@@ -1041,11 +1293,13 @@ namespace UnityDebug
         {
             if (!m_DebuggeeExecuting)
             {
-                Log.Write($"[DIAG] WaitForSuspend({caller}): debuggee not executing, skip wait");
+                if (Log.DiagnosticsEnabled)
+                    Log.DiagWrite($"[DIAG] WaitForSuspend({caller}): debuggee not executing, skip wait");
                 return;
             }
 
-            Log.Write($"[DIAG] WaitForSuspend({caller}): waiting for suspend signal (m_DebuggeeExecuting=true)...");
+            if (Log.DiagnosticsEnabled)
+                Log.DiagWrite($"[DIAG] WaitForSuspend({caller}): waiting for suspend signal (m_DebuggeeExecuting=true)...");
             var sw = Stopwatch.StartNew();
 
             // 用带超时的 WaitOne，每 5 秒打一次心跳日志，总超时 60 秒报警
@@ -1054,19 +1308,20 @@ namespace UnityDebug
                 if (m_ResumeEvent.WaitOne(5000))
                 {
                     sw.Stop();
-                    Log.Write($"[DIAG] WaitForSuspend({caller}): got signal after {sw.ElapsedMilliseconds}ms");
+                    if (Log.DiagnosticsEnabled)
+                        Log.DiagWrite($"[DIAG] WaitForSuspend({caller}): got signal after {sw.ElapsedMilliseconds}ms");
                     m_DebuggeeExecuting = false;
                     return;
                 }
 
                 // 超时心跳
-                Log.Write($"[DIAG] WaitForSuspend({caller}): still waiting... elapsed={sw.ElapsedMilliseconds}ms, m_Session.IsRunning={m_Session?.IsRunning}, m_Session.HasExited={m_Session?.HasExited}");
-                SendOutput("stderr", $"[DIAG] WaitForSuspend({caller}): blocked for {sw.ElapsedMilliseconds}ms waiting for debuggee suspend\n");
+                Log.Write($"WaitForSuspend({caller}): still waiting... elapsed={sw.ElapsedMilliseconds}ms, m_Session.IsRunning={m_Session?.IsRunning}, m_Session.HasExited={m_Session?.HasExited}");
+                SendOutput("stderr", $"WaitForSuspend({caller}): blocked for {sw.ElapsedMilliseconds}ms waiting for debuggee suspend\n");
 
                 if (sw.ElapsedMilliseconds > 60000)
                 {
-                    Log.Write($"[DIAG] WaitForSuspend({caller}): TIMEOUT after {sw.ElapsedMilliseconds}ms! Forcing m_DebuggeeExecuting=false to unblock.");
-                    SendOutput("stderr", $"[DIAG] WaitForSuspend({caller}): TIMEOUT! DAP message loop may be stuck. Forcing continue.\n");
+                    Log.Write($"WaitForSuspend({caller}): TIMEOUT after {sw.ElapsedMilliseconds}ms! Forcing m_DebuggeeExecuting=false to unblock.");
+                    SendOutput("stderr", $"WaitForSuspend({caller}): TIMEOUT! DAP message loop may be stuck. Forcing continue.\n");
                     m_DebuggeeExecuting = false;
                     return;
                 }

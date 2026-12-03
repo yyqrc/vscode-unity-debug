@@ -60,7 +60,8 @@ namespace UnityDebug
             {
                 Log.Write($"Could not find the correct process name: {targetName}");
                 Log.Write("These are the one that could be found: ");
-                processes = UnityProcessDiscovery.GetAttachableProcesses();
+                if (options != UnityProcessDiscovery.GetProcessOptions.Editor)
+                    processes = UnityProcessDiscovery.GetAttachableProcesses();
                 processes.ForEach(process => Log.Write($"{process.Name} : {process.Id}"));
             }
 

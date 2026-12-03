@@ -75,17 +75,17 @@ class UnityDebugConfigurationProvider implements DebugConfigurationProvider {
             },
             {
                 name: "Xbox One Player",
-                type: "unity",
+                type: "unity-legacy",
                 request: "launch"
             },
             {
                 name: "PS4 Player",
-                type: "unity",
+                type: "unity-legacy",
                 request: "launch"
             },
             {
                 name: "SwitchPlayer",
-                type: "unity",
+                type: "unity-legacy",
                 request: "launch"
             }
 		];
@@ -154,7 +154,7 @@ async function startSession(context: ExtensionContext, config: any) {
     const sessionConfig = {
         "name": chosen,
         "request": "launch",
-        "type": "unity",
+        "type": "unity-legacy",
         "__exceptionOptions": exceptions.convertToExceptionOptionsDefault()
     };
     const response = await debug.startDebugging(undefined, sessionConfig);

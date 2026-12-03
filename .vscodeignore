@@ -23,7 +23,6 @@ NonUserCodeTestLib/**
 # 文档和工具
 .claude/**
 docs/**
-CHANGELOG.md
 
 # 依赖的源码（已编译到 bin）
 MonoDebug/**
@@ -40,9 +39,10 @@ node_modules/npm/**
 node_modules/make/**
 node_modules/@types/**
 
-# 排除所有 md 文件，但保留 README 和 LICENSE
+# 排除所有 md 文件，但保留 README、CHANGELOG 和 LICENSE
 *.md
 !README.md
+!CHANGELOG.md
 !LICENSE.txt
 
 # VS Code 配置

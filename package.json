@@ -1,7 +1,7 @@
 {
   "name": "unity-legacy-debug",
   "displayName": "Unity Legacy Debugger",
-  "version": "3.3.2",
+  "version": "3.3.3",
   "publisher": "ashiqi",
   "description": "Debug Unity 4.x/5.x projects — attach C# debugger to Unity Editor and Players via Mono Soft Debugger",
   "license": "MIT",
@@ -32,6 +32,9 @@
   "keywords": [
     "unity",
     "unity3d",
+    "unity5",
+    "mono",
+    "csharp",
     "debugger",
     "debug"
   ],

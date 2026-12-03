@@ -6,6 +6,12 @@ Git: https://github.com/Unity-Technologies/vscode-unity-debug
 Changes
 -------
 
+3.3.3
+=====
+ - Fix remaining `"type": "unity"` references in `Unity Attach Debugger` command (`startSession`) and console launch templates (`Xbox One Player`, `PS4 Player`, `SwitchPlayer`) to use `"unity-legacy"`
+ - Update `README.md` / `README_CN.md` to accurately reflect Unity 4.x / 5.x improvements, supported capabilities, `.NET Framework 4.8` requirement, log path, and environment variables
+ - Add `CHANGELOG.md` into VSIX packaging and expand Marketplace search keywords
+
 3.3.2
 =====
  - Target .NET Framework 4.8 for UnityDebug adapter and Mono debugger libraries
